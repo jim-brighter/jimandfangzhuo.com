@@ -1,7 +1,7 @@
 import { DynamoDBClient, PutItemCommand } from '@aws-sdk/client-dynamodb';
 import { ListObjectsV2Command, ListObjectsV2CommandOutput, S3Client } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
-import { exec, execSync } from 'node:child_process';
+import { execFile, execSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -9,8 +9,15 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 
 // Initialize AWS SDK clients
-const s3 = new S3Client({ region: 'us-east-1' });
-const dynamo = new DynamoDBClient({ region: 'us-east-1' });
+const s3 = new S3Client({
+  region: 'us-east-1',
+  maxAttempts: 5,
+  retryMode: 'adaptive'
+});
+const dynamo = new DynamoDBClient({
+  region: 'us-east-1',
+  maxAttempts: 5
+});
 
 const IMAGES_BUCKET = 'jimandfangzhuo.com-images-us-east-1';
 const THUMBNAILS_BUCKET = 'jimandfangzhuo.com-thumbnails-us-east-1';
@@ -90,39 +97,164 @@ interface ExifMetadata {
 function fetchAllMetadata(albumPath: string): Promise<Map<string, ExifMetadata>> {
   return new Promise((resolve) => {
     const absolutePath = path.resolve(albumPath);
-    const cmd = `exiftool -json -CreateDate -DateTimeOriginal -d %s -r "${absolutePath}"`;
 
     console.log('Extracting image/video metadata in batch...');
-    exec(cmd, { maxBuffer: 100 * 1024 * 1024 }, (err, stdout) => {
-      const metadataMap = new Map<string, ExifMetadata>();
-      if (err) {
-        console.warn('Warning: exiftool failed to extract metadata in batch. Falling back to individual filesystem stats.', err.message);
-        return resolve(metadataMap);
-      }
-      try {
-        const list: ExifMetadata[] = JSON.parse(stdout);
-        for (const item of list) {
-          if (item.SourceFile) {
-            metadataMap.set(path.resolve(item.SourceFile), item);
-          }
+    execFile(
+      'exiftool',
+      ['-json', '-CreateDate', '-DateTimeOriginal', '-d', '%s', '-r', absolutePath],
+      { maxBuffer: 100 * 1024 * 1024 },
+      (err, stdout) => {
+        const metadataMap = new Map<string, ExifMetadata>();
+        if (err) {
+          console.warn('Warning: exiftool failed to extract metadata in batch. Falling back to individual filesystem stats.', err.message);
+          return resolve(metadataMap);
         }
-      } catch (e: unknown) {
-        const err2 = e as Error;
-        console.warn('Warning: failed to parse exiftool JSON output.', err2.message);
+        try {
+          const list: ExifMetadata[] = JSON.parse(stdout);
+          for (const item of list) {
+            if (item.SourceFile) {
+              metadataMap.set(path.resolve(item.SourceFile), item);
+            }
+          }
+        } catch (e: unknown) {
+          const err2 = e as Error;
+          console.warn('Warning: failed to parse exiftool JSON output.', err2.message);
+        }
+        resolve(metadataMap);
       }
-      resolve(metadataMap);
+    );
+  });
+}
+
+// Helper to run external binary safely without shell escaping issues
+function runFileCommand(cmd: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { maxBuffer: 10 * 1024 * 1024 }, (err, _stdout, stderr) => {
+      if (err) {
+        const detail = stderr?.trim().split('\n').slice(-3).join(' | ');
+        reject(new Error(detail ? `${err.message} (${detail})` : err.message));
+      } else {
+        resolve();
+      }
     });
   });
 }
 
-// Helper to run shell command
-function runCommand(cmd: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    exec(cmd, (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
+// Generate video thumbnail using fast seek at 1s, falling back to frame 0 for short clips (< 1s)
+async function generateVideoThumbnail(inputPath: string, outputPath: string): Promise<void> {
+  const baseOutputArgs = [
+    '-map', '0:v:0',
+    '-frames:v', '1',
+    '-vf', 'scale=600:-2',
+    '-q:v', '2',
+    '-update', '1',
+    outputPath
+  ];
+
+  const hasValidOutput = () => fs.existsSync(outputPath) && fs.statSync(outputPath).size > 0;
+
+  try {
+    await runFileCommand('ffmpeg', ['-y', '-nostdin', '-ss', '00:00:01', '-i', inputPath, ...baseOutputArgs]);
+    if (hasValidOutput()) {
+      return;
+    }
+  } catch {
+    // Fall through and retry at frame 0 (handles clips shorter than 1 second)
+  }
+
+  await runFileCommand('ffmpeg', ['-y', '-nostdin', '-i', inputPath, ...baseOutputArgs]);
+  if (!hasValidOutput()) {
+    throw new Error('ffmpeg exited without producing a thumbnail image');
+  }
+}
+
+// List existing S3 object keys under a prefix
+async function listExistingKeys(bucket: string, prefix: string): Promise<Set<string>> {
+  const keys = new Set<string>();
+  let continuationToken: string | undefined = undefined;
+  do {
+    const listRes: ListObjectsV2CommandOutput = await s3.send(new ListObjectsV2Command({
+      Bucket: bucket,
+      Prefix: prefix,
+      ContinuationToken: continuationToken
+    }));
+    if (listRes.Contents) {
+      for (const obj of listRes.Contents) {
+        if (obj.Key) {
+          keys.add(obj.Key);
+        }
+      }
+    }
+    continuationToken = listRes.NextContinuationToken;
+  } while (continuationToken);
+  return keys;
+}
+
+const RETRYABLE_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'NetworkingError',
+  'TimeoutError',
+  'RequestTimeout',
+  'SlowDown',
+  'InternalError',
+  'ServiceUnavailable'
+]);
+
+function isRetryableUploadError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+  if (e.code && RETRYABLE_ERROR_CODES.has(e.code)) return true;
+  if (e.name && RETRYABLE_ERROR_CODES.has(e.name)) return true;
+  const status = e.$metadata?.httpStatusCode;
+  if (status && (status === 408 || status === 429 || status >= 500)) return true;
+  if (e.message && /(ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|network|timeout)/i.test(e.message)) return true;
+  return false;
+}
+
+// Upload a file to S3 with bounded multipart concurrency and exponential backoff retries
+async function uploadFileWithRetry(
+  bucket: string,
+  key: string,
+  filePath: string,
+  contentType: string,
+  label: string,
+  maxRetries = 4
+): Promise<void> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const stream = fs.createReadStream(filePath);
+    try {
+      const upload = new Upload({
+        client: s3,
+        queueSize: 2,
+        partSize: 5 * 1024 * 1024,
+        params: {
+          Bucket: bucket,
+          Key: key,
+          Body: stream,
+          ContentType: contentType,
+          StorageClass: 'INTELLIGENT_TIERING'
+        }
+      });
+      await upload.done();
+      return;
+    } catch (e: unknown) {
+      stream.destroy();
+      const err = e as Error;
+      if (attempt < maxRetries && isRetryableUploadError(err)) {
+        const delayMs = Math.min(1000 * (2 ** attempt) + Math.floor(Math.random() * 500), 15000);
+        console.warn(`Retry ${attempt + 1}/${maxRetries} uploading ${label} after error (${err.message}); waiting ${delayMs}ms...`);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 // Content-type lookup
@@ -224,27 +356,16 @@ async function main() {
   const totalFiles = filesToUpload.length;
   console.log(`Uploading ${totalFiles} files from ${cleanPath}...`);
 
-  // Fetch existing S3 objects to skip already-uploaded files
-  console.log('Checking S3 bucket for existing files to enable resume capability...');
-  const existingKeys = new Set<string>();
-  let continuationToken: string | undefined = undefined;
+  // Fetch existing S3 objects from both buckets to support resuming and backfilling missing thumbnails
+  console.log('Checking S3 buckets for existing files to enable resume capability...');
+  let existingImageKeys = new Set<string>();
+  let existingThumbnailKeys = new Set<string>();
   try {
-    do {
-      const listRes: ListObjectsV2CommandOutput = await s3.send(new ListObjectsV2Command({
-        Bucket: IMAGES_BUCKET,
-        Prefix: `${albumName}/`,
-        ContinuationToken: continuationToken
-      }));
-      if (listRes.Contents) {
-        for (const obj of listRes.Contents) {
-          if (obj.Key) {
-            existingKeys.add(obj.Key);
-          }
-        }
-      }
-      continuationToken = listRes.NextContinuationToken;
-    } while (continuationToken);
-    console.log(`Found ${existingKeys.size} files already uploaded to S3.`);
+    [existingImageKeys, existingThumbnailKeys] = await Promise.all([
+      listExistingKeys(IMAGES_BUCKET, `${albumName}/`),
+      listExistingKeys(THUMBNAILS_BUCKET, `${albumName}/`)
+    ]);
+    console.log(`Found ${existingImageKeys.size} originals and ${existingThumbnailKeys.size} thumbnails already uploaded to S3.`);
   } catch (e: unknown) {
     const err = e as Error;
     console.warn(`Warning: Failed to fetch existing S3 objects: ${err.message}. Proceeding with clean upload.`);
@@ -296,15 +417,15 @@ async function main() {
   };
 
   // Concurrency semaphores
-  const cpuSemaphore = new Semaphore(4);       // Limit thumbnail generation to 4 parallel processes
-  const networkSemaphore = new Semaphore(20);   // Limit uploads to 20 parallel uploads
+  const cpuSemaphore = new Semaphore(4);       // Limit thumbnail/conversion work to 4 parallel processes
+  const networkSemaphore = new Semaphore(5);   // Limit uploads to 5 parallel files (x2 parts = 10 streams max)
 
   let completedCount = 0;
 
   // Process a single file
   const processFile = async (filePath: string) => {
     const relativePath = path.relative(cleanPath, filePath);
-    let ext = path.extname(filePath).toLowerCase();
+    const ext = path.extname(filePath).toLowerCase();
 
     const takenAt = getCreateDate(filePath);
     const isHeic = ['.heic', '.heif'].includes(ext);
@@ -320,99 +441,104 @@ async function main() {
     const destinationKey = `${takenAt}-${uploadRelativePath}`;
     const s3Key = `${albumName}/${destinationKey}`;
 
-    if (existingKeys.has(s3Key)) {
+    const isVideo = ['.mp4', '.mov', '.m4v', '.avi'].includes(ext);
+    const isImage = isHeic || ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext);
+    const needsThumbnail = isImage || isVideo;
+
+    const originalExists = existingImageKeys.has(s3Key);
+    const thumbnailExists = !needsThumbnail || existingThumbnailKeys.has(s3Key);
+
+    if (originalExists && thumbnailExists) {
       completedCount++;
       console.log(`(${completedCount}/${totalFiles}) Skipping (already uploaded): ${relativePath}`);
       return;
     }
 
     let uploadFilePath = filePath;
-
-    if (isHeic) {
-      const tempConvertedName = `${crypto.randomUUID()}.jpg`;
-      const tempConvertedPath = path.join(tempDir, tempConvertedName);
-
-      await cpuSemaphore.acquire();
-      try {
-        console.log(`Converting HEIC ${relativePath} to JPG...`);
-        await runCommand(`sips -s format jpeg "${filePath}" --out "${tempConvertedPath}" >/dev/null 2>&1`);
-      } catch (e: unknown) {
-        const err = e as Error;
-        console.error(`Failed to convert ${relativePath} to JPG:`, err.message);
-        throw err;
-      } finally {
-        cpuSemaphore.release();
-      }
-
-      uploadFilePath = tempConvertedPath;
-      ext = '.jpg';
-    }
-
-    const isVideo = ['.mp4', '.mov', '.m4v', '.avi'].includes(ext);
-    const isImage = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext);
-
+    let tempConvertedPath: string | null = null;
     const tempThumbnail = path.join(tempDir, `${destinationKey}.jpg`);
 
-    // 1. Generate thumbnail (CPU bound)
-    let hasThumbnail = false;
-    if (isImage || isVideo) {
-      await cpuSemaphore.acquire();
-      try {
-        fs.mkdirSync(path.dirname(tempThumbnail), { recursive: true });
-        if (isImage) {
-          await runCommand(`sips -s format jpeg -Z 600 "${uploadFilePath}" --out "${tempThumbnail}" >/dev/null 2>&1`);
-          hasThumbnail = true;
-        } else if (isVideo) {
-          await runCommand(`ffmpeg -y -nostdin -i "${uploadFilePath}" -ss 00:00:01 -vframes 1 -vf "scale=600:-1" "${tempThumbnail}" >/dev/null 2>&1`);
-          hasThumbnail = true;
+    try {
+      if (isHeic && !originalExists) {
+        const tempConvertedName = `${crypto.randomUUID()}.jpg`;
+        tempConvertedPath = path.join(tempDir, tempConvertedName);
+
+        await cpuSemaphore.acquire();
+        try {
+          console.log(`Converting HEIC ${relativePath} to JPG...`);
+          await runFileCommand('sips', ['-s', 'format', 'jpeg', filePath, '--out', tempConvertedPath]);
+        } catch (e: unknown) {
+          const err = e as Error;
+          console.error(`Failed to convert ${relativePath} to JPG:`, err.message);
+          throw err;
+        } finally {
+          cpuSemaphore.release();
         }
+
+        uploadFilePath = tempConvertedPath;
+      }
+
+      // 1. Generate thumbnail if missing (CPU bound)
+      let hasThumbnail = false;
+      if (!thumbnailExists) {
+        await cpuSemaphore.acquire();
+        try {
+          fs.mkdirSync(path.dirname(tempThumbnail), { recursive: true });
+          if (isImage) {
+            await runFileCommand('sips', ['-s', 'format', 'jpeg', '-Z', '600', uploadFilePath, '--out', tempThumbnail]);
+            hasThumbnail = fs.existsSync(tempThumbnail) && fs.statSync(tempThumbnail).size > 0;
+          } else if (isVideo) {
+            await generateVideoThumbnail(uploadFilePath, tempThumbnail);
+            hasThumbnail = true;
+          }
+        } catch (e: unknown) {
+          const err = e as Error;
+          console.warn(`Warning: Failed to generate thumbnail for ${relativePath}: ${err.message}`);
+        } finally {
+          cpuSemaphore.release();
+        }
+      }
+
+      if (originalExists && !hasThumbnail) {
+        completedCount++;
+        console.log(`(${completedCount}/${totalFiles}) Original already uploaded, thumbnail still missing: ${relativePath}`);
+        return;
+      }
+
+      // 2. Upload missing assets to S3 (Network bound)
+      await networkSemaphore.acquire();
+      try {
+        if (!originalExists) {
+          await uploadFileWithRetry(
+            IMAGES_BUCKET,
+            s3Key,
+            uploadFilePath,
+            getContentType(uploadFilePath),
+            relativePath
+          );
+        }
+
+        if (!thumbnailExists && hasThumbnail && fs.existsSync(tempThumbnail)) {
+          await uploadFileWithRetry(
+            THUMBNAILS_BUCKET,
+            s3Key,
+            tempThumbnail,
+            'image/jpeg',
+            `thumbnail for ${relativePath}`
+          );
+        }
+
+        completedCount++;
+        const action = originalExists ? 'Uploaded missing thumbnail for' : 'Uploaded';
+        console.log(`(${completedCount}/${totalFiles}) ${action} ${relativePath} as ${destinationKey}`);
       } catch (e: unknown) {
         const err = e as Error;
-        console.warn(`Warning: Failed to generate thumbnail for ${relativePath}: ${err.message}`);
+        console.error(`Error uploading file ${relativePath}:`, err.message);
+        throw err;
       } finally {
-        cpuSemaphore.release();
+        networkSemaphore.release();
       }
-    }
-
-    // 2. Upload to S3 (Network bound)
-    await networkSemaphore.acquire();
-    try {
-      // Upload original (or converted JPG) using lib-storage Upload for robust retries & chunked streaming
-      const originalUpload = new Upload({
-        client: s3,
-        params: {
-          Bucket: IMAGES_BUCKET,
-          Key: `${albumName}/${destinationKey}`,
-          Body: fs.createReadStream(uploadFilePath),
-          ContentType: getContentType(uploadFilePath),
-          StorageClass: 'INTELLIGENT_TIERING'
-        }
-      });
-      await originalUpload.done();
-
-      // Upload thumbnail
-      if (hasThumbnail && fs.existsSync(tempThumbnail)) {
-        const thumbnailUpload = new Upload({
-          client: s3,
-          params: {
-            Bucket: THUMBNAILS_BUCKET,
-            Key: `${albumName}/${destinationKey}`,
-            Body: fs.createReadStream(tempThumbnail),
-            ContentType: 'image/jpeg',
-            StorageClass: 'INTELLIGENT_TIERING'
-          }
-        });
-        await thumbnailUpload.done();
-      }
-
-      completedCount++;
-      console.log(`(${completedCount}/${totalFiles}) Uploaded ${relativePath} as ${destinationKey}`);
-    } catch (e: unknown) {
-      const err = e as Error;
-      console.error(`Error uploading file ${relativePath}:`, err.message);
-      throw err;
     } finally {
-      networkSemaphore.release();
       // Clean up temp thumbnail file immediately to save disk space
       try {
         if (fs.existsSync(tempThumbnail)) {
@@ -421,11 +547,11 @@ async function main() {
       } catch {
         // Ignore
       }
-      // Clean up converted HEIC temp file
-      if (isHeic) {
+      // Clean up converted HEIC temp file (never the original source file)
+      if (tempConvertedPath) {
         try {
-          if (fs.existsSync(uploadFilePath)) {
-            fs.unlinkSync(uploadFilePath);
+          if (fs.existsSync(tempConvertedPath)) {
+            fs.unlinkSync(tempConvertedPath);
           }
         } catch {
           // Ignore
@@ -434,12 +560,19 @@ async function main() {
     }
   };
 
-  // Run all processes concurrently
-  try {
-    await Promise.all(filesToUpload.map(file => processFile(file)));
-  } catch (e: unknown) {
-    const err = e as Error;
-    console.error('Sync failed due to errors:', err.message);
+  // Run all processes concurrently and wait for all to settle so in-flight uploads finish cleanly
+  const results = await Promise.allSettled(filesToUpload.map(file => processFile(file)));
+  const failures = results
+    .map((res, idx) => ({ res, file: path.relative(cleanPath, filesToUpload[idx]) }))
+    .filter((entry): entry is { res: PromiseRejectedResult; file: string } => entry.res.status === 'rejected');
+
+  if (failures.length > 0) {
+    console.error(`\nSync failed with ${failures.length} error(s):`);
+    for (const { file, res } of failures) {
+      const reason = res.reason instanceof Error ? res.reason.message : String(res.reason);
+      console.error(`  - ${file}: ${reason}`);
+    }
+    console.error('Re-run the script to resume; already uploaded files and thumbnails will be skipped.');
     cleanup();
     process.exit(1);
   }

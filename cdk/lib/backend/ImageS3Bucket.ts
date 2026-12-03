@@ -19,7 +19,8 @@ export class ImageS3Bucket extends Bucket {
       lifecycleRules: [{
         enabled: true,
         expiredObjectDeleteMarker: true,
-        noncurrentVersionExpiration: Duration.days(30)
+        noncurrentVersionExpiration: Duration.days(30),
+        abortIncompleteMultipartUploadAfter: Duration.days(1)
       }],
       replicationRules: [{
         deleteMarkerReplication: true,
