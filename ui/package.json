@@ -10,9 +10,9 @@
   },
   "devDependencies": {
     "typescript": "~7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
   },
   "dependencies": {
-    "aws-amplify": "^6.22.2"
+    "aws-amplify": "^6.22.3"
   }
 }
